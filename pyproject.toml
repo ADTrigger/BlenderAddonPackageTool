@@ -1,0 +1,19 @@
+[project]
+name = "blenderaddonpackagetool"
+version = "0.0.0"
+description = "Blender add-on development framework and packaging tool"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+    # Blender 5.3 尚未发布独立的 PyPI 包（fake-bpy-module-5.3），
+    # 这里使用对应 Blender 最新日构建（含 5.3 API）的 fake-bpy-module-latest。
+    "fake-bpy-module-latest>=20261212",
+    "watchdog>=4.0.0",
+    # 框架在运行时通过 `python -m pip install` 校验/安装 fake-bpy-module，
+    # 因此 venv 内需保留 pip，避免 uv 管理环境（默认不含 pip）导致导入 framework 报错。
+    "pip>=24.0",
+]
+
+[tool.uv]
+# 该目录是一个源码工作区（非可安装库），仅用 uv 管理 Python 环境与依赖。
+package = false

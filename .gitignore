@@ -158,3 +158,9 @@ cython_debug/
 #  option (not recommended) you can uncomment the following to ignore the entire idea folder.
 .idea/
 config.ini
+
+# 个人插件目录（通常是指向个人插件仓库的软链接，不参与工具分发）
+# Personal addon directories (usually symlinks to your own addon repositories, excluded from distribution)
+/addons/*
+!/addons/__init__.py
+!/addons/sample_addon/
