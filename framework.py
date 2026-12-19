@@ -1,5 +1,6 @@
 import ast
 import atexit
+import json
 import os
 import re
 import shutil
@@ -7,6 +8,7 @@ import subprocess
 import sys
 import threading
 import time
+from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 
@@ -37,6 +39,24 @@ _ADDON_TEMPLATE = "sample_addon"
 _ADDONS_FOLDER = "addons"
 _ADDON_ROOT = os.path.join(PROJECT_ROOT, _ADDONS_FOLDER)
 
+
+@dataclass
+class TestTarget:
+    """单个被测插件在测试过程中的路径信息"""
+    name: str
+    init_file: str
+    installed_path: str
+    signature_path: str
+    dependencies: set
+
+# 监听代码变化时需要忽略的目录
+_ignored_watch_dirs = {".venv", "venv", "__pycache__", ".git", ".idea", ".pytest_cache"}
+
+
+def is_ignored_watch_path(path: str) -> bool:
+    return bool(set(os.path.normpath(path).split(os.sep)) & _ignored_watch_dirs)
+
+
 # Install fake bpy module only when user have configured the blender executable path
 # 仅在用户配置了Blender可执行文件路径时安装fake bpy模块 避免在非Blender环境下安装fake bpy模块(如CICD流程中)
 if os.path.isfile(BLENDER_EXE_PATH):
@@ -57,11 +77,61 @@ def new_addon(addon_name: str):
         write_utf8(py_file, content)
 
 
-def test_addon(addon_name, enable_watch=True):
-    init_file = get_init_file_path(addon_name)
+def test_addons(addon_names, enable_watch=True):
+    # 在一个Blender实例中同时测试多个插件，每个插件独立热更新
+    # Test multiple addons in one Blender instance, each addon is hot reloaded independently
+    targets = resolve_targets(addon_names)
     if not enable_watch:
         print('Do not auto reload addon when file changed')
-    start_test(init_file, addon_name, enable_watch=enable_watch)
+    start_test(targets, enable_watch=enable_watch)
+
+
+def test_addon(addon_name, enable_watch=True):
+    # 兼容只测试单个插件的调用方式
+    test_addons([addon_name], enable_watch=enable_watch)
+
+
+def resolve_targets(addon_names) -> list:
+    # 将插件名列表解析为测试目标，重复的名字只保留一次
+    if BLENDER_ADDON_PATH is None:
+        # 无法得到Blender插件路径 请检查在main.py或config.ini中的配置
+        raise ValueError(
+            "Could not find Blender addon installation path. Please check the configuration in main.py or config.ini")
+    targets = []
+    visited_names = set()
+    for addon_name in addon_names:
+        if addon_name in visited_names:
+            continue
+        visited_names.add(addon_name)
+        init_file = get_init_file_path(addon_name)
+        installed_path = os.path.normpath(os.path.join(BLENDER_ADDON_PATH, addon_name))
+        targets.append(TestTarget(name=addon_name,
+                                  init_file=init_file,
+                                  installed_path=installed_path,
+                                  signature_path=os.path.join(installed_path, _addon_md5__signature),
+                                  dependencies=collect_addon_dependencies(addon_name)))
+    return targets
+
+
+def collect_addon_dependencies(addon_name: str) -> set:
+    # 与release_addon中收集依赖的方式保持一致，用于判断某个文件变化会影响哪些插件
+    addon_files = {os.path.abspath(py_file) for py_file in search_files(os.path.join(_ADDON_ROOT, addon_name), {".py"})}
+    addon_files.add(os.path.abspath(os.path.join(_ADDON_ROOT, "__init__.py")))
+    dependencies = find_all_dependencies(list(addon_files), PROJECT_ROOT)
+    return {os.path.normcase(os.path.abspath(dependency)) for dependency in dependencies}
+
+
+def get_affected_targets(targets: list, changed_paths: set) -> list:
+    # 文件位于插件目录内，或属于插件的依赖闭包时，认为该插件需要重建
+    affected_targets = []
+    for target in targets:
+        addon_dir = os.path.normcase(os.path.abspath(os.path.join(_ADDON_ROOT, target.name))) + os.sep
+        for changed_path in changed_paths:
+            changed_path = os.path.normcase(os.path.abspath(changed_path))
+            if changed_path.startswith(addon_dir) or changed_path in target.dependencies:
+                affected_targets.append(target)
+                break
+    return affected_targets
 
 
 def get_init_file_path(addon_name):
@@ -72,90 +142,132 @@ def get_init_file_path(addon_name):
     return target_init_file_path
 
 
-# The following code will be injected into the blender python environment to enable hot reload
+# The following code will be executed inside the blender python environment to enable all tested addons
+# and hot reload them independently when their files change
+# 以下代码会被注入到Blender中，用于一次性启用所有被测插件，并在文件变化时按插件独立热更新
 # https://devtalk.blender.org/t/plugin-hot-reload-by-cleaning-sys-modules/20040
-start_up_command = """
-import bpy
-from bpy.app.handlers import persistent
+_live_reload_script_template = """
+import json
 import os
 import sys
-existing_addon_md5 = ""
-try:
-    bpy.ops.preferences.addon_enable(module="{addon_name}")
-except Exception as e:
-    print("Addon enable failed:", e)
+
+import bpy
+from bpy.app.handlers import persistent
+
+_ADDONS = json.loads(r'''__ADDONS_JSON__''')
+_addon_md5 = {item["name"]: "" for item in _ADDONS}
+
+
+def enable_addons():
+    for item in _ADDONS:
+        try:
+            bpy.ops.preferences.addon_enable(module=item["name"])
+        except Exception as e:
+            print("Addon enable failed:", item["name"], e)
+
+
+def reload_addon(item):
+    name = item["name"]
+    try:
+        bpy.ops.preferences.addon_disable(module=name)
+    except Exception as e:
+        print("Addon disable failed:", name, e)
+    # 精确匹配插件包名及其子模块，避免 addon_a 误删 addon_ab 的模块
+    for module_name in [k for k in list(sys.modules) if k == name or k.startswith(name + ".")]:
+        del sys.modules[module_name]
+    try:
+        bpy.ops.preferences.addon_enable(module=name)
+        print("Addon updated:", name)
+    except Exception as e:
+        print("Addon update failed:", name, e)
+
 
 def watch_update_tick():
-    global existing_addon_md5
-    if os.path.exists("{addon_signature}"):
-        with open("{addon_signature}", "r") as f:
+    for item in _ADDONS:
+        name = item["name"]
+        signature = item["signature"]
+        if not os.path.exists(signature):
+            continue
+        with open(signature, "r") as f:
             addon_md5 = f.read()
-        if existing_addon_md5 == "":
-            existing_addon_md5 = addon_md5
-        elif existing_addon_md5 != addon_md5:
-            print("Addon file changed, start to update the addon")
-            try:
-                bpy.ops.preferences.addon_disable(module="{addon_name}")
-                all_modules = sys.modules
-                all_modules = dict(sorted(all_modules.items(),key= lambda x:x[0])) #sort them
-                for k,v in all_modules.items():
-                    if k.startswith("{addon_name}"):
-                        del sys.modules[k]
-                bpy.ops.preferences.addon_enable(module="{addon_name}")
-            except Exception as e:
-                print("Addon update failed:", e)
-            existing_addon_md5 = addon_md5
-            print("Addon updated")
+        if _addon_md5[name] == "":
+            _addon_md5[name] = addon_md5
+        elif _addon_md5[name] != addon_md5:
+            print("Addon file changed, start to update the addon:", name)
+            reload_addon(item)
+            _addon_md5[name] = addon_md5
     return 1.0
+
 
 @persistent
 def register_watch_update_tick(dummy):
     print("Watching for addon update...")
-    bpy.app.timers.register(watch_update_tick)
+    if not bpy.app.timers.is_registered(watch_update_tick):
+        bpy.app.timers.register(watch_update_tick)
 
+
+enable_addons()
 register_watch_update_tick(None)
 bpy.app.handlers.load_post.append(register_watch_update_tick)
 """
+_addons_json_placeholder = "__ADDONS_JSON__"
 
 
-def start_test(init_file, addon_name, enable_watch=True):
-    update_addon_for_test(init_file, addon_name)
-    test_addon_path = os.path.normpath(os.path.join(BLENDER_ADDON_PATH, addon_name))
+def write_runtime_script(targets: list) -> str:
+    # 生成注入Blender的热更新脚本，写入文件而不是用--python-expr传入，避免多插件时命令行过长和转义问题
+    addons = [{"name": target.name, "signature": target.signature_path.replace("\\", "/")} for target in targets]
+    script = _live_reload_script_template.replace(_addons_json_placeholder,
+                                                  json.dumps(addons, ensure_ascii=False))
+    script_path = os.path.join(TEST_RELEASE_DIR, "_live_reload.py")
+    write_utf8(script_path, script)
+    return script_path
+
+
+def build_enable_script(targets: list) -> str:
+    # 不需要热更新时，只生成启用所有插件的表达式
+    lines = ["import bpy"]
+    for target in targets:
+        lines.append(f'bpy.ops.preferences.addon_enable(module="{target.name}")')
+    return "\n".join(lines)
+
+
+def start_test(targets: list, enable_watch=True):
+    for target in targets:
+        update_addon_for_test(target)
+    installed_paths = [target.installed_path for target in targets]
+
+    def remove_installed_addons():
+        for installed_path in installed_paths:
+            if os.path.exists(installed_path):
+                shutil.rmtree(installed_path)
 
     if not enable_watch:
-        def exit_handler():
-            if os.path.exists(test_addon_path):
-                shutil.rmtree(test_addon_path)
-
-        atexit.register(exit_handler)
+        atexit.register(remove_installed_addons)
         try:
             execute_blender_script(
-                [BLENDER_EXE_PATH, "--python-use-system-env", "--python-expr",
-                 f"import bpy\nbpy.ops.preferences.addon_enable(module=\"{addon_name}\")"], test_addon_path)
+                [BLENDER_EXE_PATH, "--python-use-system-env", "--python-expr", build_enable_script(targets)],
+                installed_paths)
         finally:
-            exit_handler()
+            remove_installed_addons()
         return
 
-    # start_watch_for_update(init_file, addon_name)
     stop_event = threading.Event()
-    thread = threading.Thread(target=start_watch_for_update, args=(init_file, addon_name, stop_event))
+    event_handler, observer = create_file_watcher()
+    observer.start()
+    thread = threading.Thread(target=start_watch_for_update, args=(targets, event_handler, observer, stop_event))
     thread.start()
 
     def exit_handler():
         stop_event.set()
         thread.join()
-        if os.path.exists(test_addon_path):
-            shutil.rmtree(test_addon_path)
+        remove_installed_addons()
 
     atexit.register(exit_handler)
 
-    python_script = start_up_command.format(addon_name=addon_name,
-                                            addon_signature=os.path.join(test_addon_path,
-                                                                         _addon_md5__signature).replace("\\", "/"))
-
+    runtime_script_path = write_runtime_script(targets)
     try:
-        execute_blender_script([BLENDER_EXE_PATH, "--python-use-system-env", "--python-expr", python_script],
-                               test_addon_path)
+        execute_blender_script([BLENDER_EXE_PATH, "--python-use-system-env", "--python", runtime_script_path],
+                               installed_paths)
     finally:
         exit_handler()
 
@@ -164,13 +276,14 @@ def start_test(init_file, addon_name, enable_watch=True):
 _addon_on_init_file = os.path.abspath(os.path.join(PROJECT_ROOT, "__init__.py"))
 
 
-def execute_blender_script(args, addon_path):
+def execute_blender_script(args, addon_paths: list):
     process = subprocess.Popen(args, stderr=subprocess.PIPE, text=True, encoding="utf-8")
     try:
         for line in process.stderr:
             line: str
             if line.lstrip().startswith("File"):
-                line = line.replace(addon_path, PROJECT_ROOT)
+                for addon_path in addon_paths:
+                    line = line.replace(addon_path, PROJECT_ROOT)
             sys.stderr.write(line)
     except KeyboardInterrupt:
         sys.stderr.write("interrupted, terminating the child process...\n")
@@ -620,64 +733,115 @@ def find_all_py_modules(root_dir: str) -> set:
     return all_py_modules
 
 
-def start_watch_for_update(init_file, addon_name, stop_event: threading.Event):
+def create_file_watcher():
+    # 生成文件监听器和Observer。注意Windows下Observer如果在子线程中启动会收不到任何事件，
+    # 因此必须在主线程创建并启动，再由start_watch_for_update在子线程中消费事件
     install_if_missing("watchdog")
     from watchdog.events import FileSystemEventHandler
-    from watchdog.observers import Observer
+
+    if sys.platform.startswith("win"):
+        # Windows下watchdog的ReadDirectoryChangesW实现会漏掉子目录中的文件变化，改用轮询保证稳定
+        from watchdog.observers.polling import PollingObserver as Observer
+    else:
+        from watchdog.observers import Observer
 
     class FileUpdateHandler(FileSystemEventHandler):
         def __init__(self):
             super(FileUpdateHandler, self).__init__()
-            self.has_update = False
+            self.updated_paths = set()
 
         def on_any_event(self, event):
-            source_path = event.src_path
-            if source_path.endswith(".py"):
-                self.has_update = True
+            # 移动文件时源路径和目标路径都可能需要触发重建
+            changed_paths = {event.src_path}
+            dest_path = getattr(event, "dest_path", None)
+            if dest_path:
+                changed_paths.add(dest_path)
+            for changed_path in changed_paths:
+                if changed_path.endswith(".py") and not is_ignored_watch_path(changed_path):
+                    self.updated_paths.add(changed_path)
 
-        def clear_update(self):
-            self.has_update = False
+        def get_updates(self) -> set:
+            return set(self.updated_paths)
 
-    path = PROJECT_ROOT
+        def clear_updates(self):
+            self.updated_paths.clear()
+
     event_handler = FileUpdateHandler()
     observer = Observer()
-    observer.schedule(event_handler, path, recursive=True)
-    observer.start()
+    observer.schedule(event_handler, PROJECT_ROOT, recursive=True)
+    return event_handler, observer
 
+
+def start_watch_for_update(targets: list, event_handler, observer, stop_event: threading.Event):
     try:
         while not stop_event.is_set():
             time.sleep(1)
-            if event_handler.has_update:
+            updated_paths = event_handler.get_updates()
+            if not updated_paths:
+                continue
+            affected_targets = get_affected_targets(targets, updated_paths)
+            if not affected_targets:
+                # 变化的文件不属于任何被测插件及其依赖，忽略
+                event_handler.clear_updates()
+                continue
+            print("Addon file changed, start to update:", ", ".join(target.name for target in affected_targets))
+            all_updated = True
+            for target in affected_targets:
                 try:
-                    update_addon_for_test(init_file, addon_name)
-                    event_handler.clear_update()
+                    update_addon_for_test(target)
+                    # 插件新增/删除导入后依赖关系会变化，重建后重新收集
+                    target.dependencies = collect_addon_dependencies(target.name)
                 except Exception as e:
+                    all_updated = False
                     print(e)
                     print(
                         "Addon updated failed: Please make sure no other process is"
-                        " using the addon folder. You might need to restart the test to update the addon in Blender.")
-        print("Stop watching for update...")
-
-    except KeyboardInterrupt:
+                        " using the addon folder. You might need to restart the test to update the addon in Blender.",
+                        target.name)
+            if all_updated:
+                event_handler.clear_updates()
+    finally:
         observer.stop()
         observer.join()
+        print("Stop watching for update...")
 
 
-def update_addon_for_test(init_file, addon_name):
+def replace_folder(source_path: str, target_path: str):
+    # Blender运行时可能仍占用安装目录中的.pyc文件，删除失败时短暂重试；
+    # 仍失败则退化为直接覆盖，避免热更新彻底中断
+    for attempt in range(3):
+        try:
+            if os.path.exists(target_path):
+                shutil.rmtree(target_path)
+            break
+        except OSError as e:
+            if attempt == 2:
+                print("Addon folder is in use, overwrite it directly:", target_path, e)
+                shutil.copytree(source_path, target_path, dirs_exist_ok=True)
+                return
+            time.sleep(0.2)
+    shutil.copytree(source_path, target_path)
+
+
+def write_signature_file(signature_path: str, content: str):
+    # 先写临时文件再替换，避免Blender中的定时器读到空文件或半截内容
+    tmp_path = signature_path + ".tmp"
+    write_utf8(tmp_path, content)
+    os.replace(tmp_path, signature_path)
+
+
+def update_addon_for_test(target: TestTarget):
     if BLENDER_ADDON_PATH is None:
         # 无法得到Blender插件路径 请检查在main.py或config.ini中的配置
         raise ValueError(
             "Could not find Blender addon installation path. Please check the configuration in main.py or config.ini")
-    addon_path = release_addon(init_file, addon_name, with_timestamp=False,
+    addon_path = release_addon(target.init_file, target.name, with_timestamp=False,
                                is_extension=IS_EXTENSION,
                                release_dir=TEST_RELEASE_DIR, need_zip=False)
-    executable_path = os.path.join(os.path.dirname(addon_path), addon_name)
+    executable_path = os.path.join(os.path.dirname(addon_path), target.name)
 
-    test_addon_path = os.path.join(BLENDER_ADDON_PATH, addon_name)
-    if os.path.exists(test_addon_path):
-        shutil.rmtree(test_addon_path)
-    shutil.copytree(executable_path, test_addon_path)
+    replace_folder(executable_path, target.installed_path)
 
     # write an MD5 to the addon folder to inform the addon content has been changed
     addon_md5 = get_md5_folder(executable_path)
-    write_utf8(os.path.join(test_addon_path, _addon_md5__signature), addon_md5)
+    write_signature_file(target.signature_path, addon_md5)

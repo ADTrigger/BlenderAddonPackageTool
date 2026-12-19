@@ -22,6 +22,8 @@ features include:
    different addons, and helps you package only necessary modules into the zip file.
 1. Allows you to run and test your add-on in Blender with a single command. Support hot swap
    for code updates. You can see the updates in Blender immediately after saving the code.
+   Multiple addons can be tested in the same Blender instance, each addon is hot reloaded independently and only the
+   addons affected by the changed file are rebuilt.
 1. A single command to package the add-on into an installable addon package, making it easier for users to install. The
    packaging tool automatically detects and includes dependencies needed for the add-on within your project. (Not
    including 3rd party libraries)
@@ -111,6 +113,8 @@ addon_prefs.some_property
    watchdog and fake-bpy-module.
 1. Develop your addon in the newly created addon directory.
 1. Run test.py to test your addon in Blender.
+   Use `python test.py addon_a addon_b` to test multiple addons in one Blender instance. Changes to an addon's own
+   files only reload that addon, while changes to a shared module reload every addon that depends on it.
 1. Run release.py to package your addon into an installable package. The packaged addon path will appears in the
    terminal when packaged successfully.
 
@@ -192,6 +196,7 @@ test_release_dir = C:/path/to/test/release/dir
 1. 一条命令创建模版插件，方便进行快速开发
 1. 支持在一个项目中开发多个插件，可以让你在不同的插件之间复用函数功能，它可以自动检测功能模块之间的依赖关系，将相关联的模块打包到zip文件中，而不包含不必要的模块
 1. 在IDE中可以通过一条命令在Blender上运行插件的测试, 支持代码热更新，保存代码后可以立即在Blender中看到变化
+   支持在同一个Blender实例中同时测试多个插件，每个插件独立热更新，且只会重建受改动文件影响的插件
 1. 一条命令将插件打包成一个安装包，方便用户安装，打包工具自动检测插件的依赖关系，自动打包插件所需的依赖文件(
    不包括引用的外部库)
 1. 提供了常用的插件开发工具，比如自动加载类的auto_load工具，提供国际化翻译的i18n工具，方便新手开发者进行高水平插件开发
@@ -275,6 +280,8 @@ addon_prefs.some_property
 1. 运行 create.py 在您的 IDE 中创建一个新的插件。第一次运行时需要联网下载依赖库,包括watchdog和fake-bpy-module
 1. 在新创建的插件目录中开发您的插件。
 1. 运行 test.py 在 Blender 中测试您的插件。
+   使用 `python test.py addon_a addon_b` 可以在同一个Blender实例中同时测试多个插件。修改插件自身的文件只会热更新该插件，
+   修改被多个插件共用的模块会热更新所有依赖它的插件。
 1. 运行 release.py 将您的插件打包成可安装的包。成功打包后，终端中将显示打包插件的路径。
 
 ## 框架提供的功能

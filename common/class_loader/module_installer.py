@@ -33,6 +33,18 @@ def install_if_missing(package):
         install(package)
 
 
+def get_installed_fake_bpy_module():
+    """返回已安装的 fake-bpy-module 包名(小写)，未安装返回 None
+    新版本的 fake-bpy-module 只提供 *-stubs 包，bpy 无法被真正 import，
+    因此不能用 has_module("bpy") 判断是否已安装
+    """
+    for dist in importlib.metadata.distributions():
+        name = (dist.metadata["Name"] or "").lower()
+        if name.startswith("fake-bpy-module"):
+            return name
+    return None
+
+
 def get_blender_version(blender_exe_path):
     try:
         # Run the Blender executable with --version
@@ -73,8 +85,10 @@ def install_fake_bpy(blender_path: str):
         print("Blender version not found in path: " + blender_path)
         blender_version = "latest"
     desired_module = "fake-bpy-module-" + blender_version
-    if has_module("bpy"):
-        if not is_package_installed(desired_module):
+    installed_module = get_installed_fake_bpy_module()
+    if installed_module is not None:
+        # 已安装 latest 时不再重复安装，也不再因为找不到对应版本的独立包而回退
+        if installed_module not in (desired_module.lower(), "fake-bpy-module-latest"):
             print("Your fake bpy module is different from the current blender version! You might need to update it.")
         return
     else:
@@ -84,7 +98,7 @@ def install_fake_bpy(blender_path: str):
         except Exception as e:
             if desired_module != "fake-bpy-module-latest":
                 print(
-                    "Failed to install fake bpy module for Blender version: " + blender_version + "! Trying to install the latest version.")
+                    f"Failed to install fake bpy module for Blender version: {blender_version}! Trying to install the latest version.")
                 install("fake-bpy-module-latest")
 
 
