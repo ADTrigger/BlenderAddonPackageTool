@@ -107,7 +107,10 @@ addon_prefs.some_property
    Properties.) to more than 2600 because some modules have the issue of being too big for intelliSense to work. You
    might also need to associate the __init__.pyi file as the python File Types
    in ![setting](https://i.ibb.co/QcYZytw/script.png) to get the auto code completion working.
-1. Configure the name of the addon you want to create (ACTIVE_ADDON) in [main.py](main.py).
+1. Keep your personal settings in a local `config.ini` (Blender executable path, default add-on, release dirs) and pass
+   add-on names on the command line, e.g. `python create.py my_addon` / `python test.py my_addon`. Do not hardcode add-on
+   names or machine specific paths into the tool sources (`main.py`, `framework.py`), so the repository stays clean and
+   safe to distribute. See [Add Optional Configuration File](#add-optional-configuration-file).
 1. Run create.py to create a new addon in your IDE. The first time you run this, it will download dependencies,
    including
    watchdog and fake-bpy-module.
@@ -115,6 +118,8 @@ addon_prefs.some_property
 1. Run test.py to test your addon in Blender.
    Use `python test.py addon_a addon_b` to test multiple addons in one Blender instance. Changes to an addon's own
    files only reload that addon, while changes to a shared module reload every addon that depends on it.
+   Add-on names belong to the command line or to a launcher script inside your add-on repository, never to the tool
+   sources.
 1. Run release.py to package your addon into an installable package. The packaged addon path will appears in the
    terminal when packaged successfully.
 
@@ -275,13 +280,15 @@ addon_prefs.some_property
 1. 对于PyCharm用户，请将idea.properties文件(点击 Help | Edit Custom Properties.)
    中的idea.max.intellisense.filesize的值更改为大于2600，因为某些模块的大小超过了intelliSense的工作范围。你可能需要将__init__
    .pyi文件关联到python File Types ![setting](https://i.ibb.co/QcYZytw/script.png) 以使自动代码补全正常工作。
-1. 在 [main.py](main.py) 中配置 Blender 可执行文件路径（BLENDER_EXE_PATH）
-1. 在 [main.py](main.py) 中配置您想要创建的插件名称（ACTIVE_ADDON）。
+1. 把个人配置放在本地的 `config.ini` 里（Blender 可执行文件路径、默认插件、发布目录等），插件名称通过命令行传入，
+   例如 `python create.py my_addon`、`python test.py my_addon`。不要把插件名或本机路径硬编码到工具源码
+   （`main.py`、`framework.py`）中，这样仓库始终是干净、可直接分发的。详见[添加可选的配置文件](#添加可选的配置文件)。
 1. 运行 create.py 在您的 IDE 中创建一个新的插件。第一次运行时需要联网下载依赖库,包括watchdog和fake-bpy-module
 1. 在新创建的插件目录中开发您的插件。
 1. 运行 test.py 在 Blender 中测试您的插件。
    使用 `python test.py addon_a addon_b` 可以在同一个Blender实例中同时测试多个插件。修改插件自身的文件只会热更新该插件，
    修改被多个插件共用的模块会热更新所有依赖它的插件。
+   插件名只应出现在命令行或插件仓库内的启动脚本里，不要写进工具源码。
 1. 运行 release.py 将您的插件打包成可安装的包。成功打包后，终端中将显示打包插件的路径。
 
 ## 框架提供的功能
